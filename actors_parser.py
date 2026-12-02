@@ -2,21 +2,12 @@ from playwright.sync_api import sync_playwright
 import time
 import telebot
 from telebot import types
+from telebot.apihelper import ApiTelegramException
 import threading
 import traceback
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-
-# ==========================================
-# БЛОКИРОВКА ПОВТОРНОГО ЗАПУСКА
-# ==========================================
-LOCK_FILE = "/tmp/bot.lock"
-if os.path.exists(LOCK_FILE):
-    print("⚠️ Обнаружен другой экземпляр бота. Завершаю работу.")
-    sys.exit(1)
-with open(LOCK_FILE, 'w') as f:
-    f.write(str(os.getpid()))
 
 # ==========================================
 # НАСТРОЙКИ
@@ -31,10 +22,9 @@ if not TOKEN or not CHAT_ID:
 bot = telebot.TeleBot(TOKEN)
 
 # ==========================================
-# ПАРСИНГ САЙТА (с защитой от пустого результата)
+# ПАРСИНГ САЙТА
 # ==========================================
 def get_current_actors(max_retries=3):
-    """Собирает актеров. Делает несколько попыток при неудаче."""
     for attempt in range(max_retries):
         try:
             with sync_playwright() as p:
@@ -45,7 +35,6 @@ def get_current_actors(max_retries=3):
                 
                 page.goto("https://www.kino-teatr.ru/mourn/y2026/m14/", timeout=60000, wait_until="domcontentloaded")
                 
-                # Ждем появления первого блока с анкетой (до 10 секунд)
                 try:
                     page.wait_for_selector("div.list_item", timeout=10000)
                 except:
@@ -137,7 +126,10 @@ def background_checker():
 
             if first_run:
                 print(f"Первый запуск: {len(current_data)} анкет.")
-                bot.send_message(CHAT_ID, f"✅ Бот запущен. Начинаю слежку.")
+                try:
+                    bot.send_message(CHAT_ID, f"✅ Бот запущен. Начинаю слежку.")
+                except Exception as e:
+                    print(f"Не удалось отправить приветствие: {e}")
                 known_links.update(current_data.keys())
                 first_run = False
             else:
@@ -148,7 +140,10 @@ def background_checker():
                         name = current_data[link]
                         print(f"  • {name}")
                         msg = f"🆕 <b>Новая анкета!</b>\n\n👤 <a href='{link}'>{name}</a>"
-                        bot.send_message(CHAT_ID, msg, parse_mode='HTML', disable_web_page_preview=True)
+                        try:
+                            bot.send_message(CHAT_ID, msg, parse_mode='HTML', disable_web_page_preview=True)
+                        except Exception as e:
+                            print(f"Ошибка отправки уведомления: {e}")
                         known_links.add(link)
                 else:
                     print("Новых нет.")
@@ -175,22 +170,44 @@ def run_health_server():
     server.serve_forever()
 
 # ==========================================
-# ЗАПУСК
+# ЗАПУСК С ОБРАБОТКОЙ 409
 # ==========================================
-if __name__ == "__main__":
-    print("Сервис 'Актеры' запускается...")
-    threading.Thread(target=run_health_server, daemon=True).start()
-    threading.Thread(target=background_checker, daemon=True).start()
-
-    # Очистка вебхука перед запуском (важно для избежания 409)
+def start_bot_polling():
+    # Даем старому контейнеру время завершиться
+    print("Ожидание 10 секунд перед запуском polling...")
+    time.sleep(10)
+    
+    # Очищаем возможный вебхук
     try:
         bot.remove_webhook()
         time.sleep(1)
     except Exception as e:
         print(f"Не удалось удалить вебхук: {e}")
 
-    print("🤖 Бот готов.")
-    try:
-        bot.polling(none_stop=True, timeout=60)
-    except Exception as e:
-        print(f"Критическая ошибка: {e}")
+    print("🤖 Бот готов. Начинаю polling...")
+    
+    while True:
+        try:
+            # infinity_polling сам обрабатывает переподключения
+            bot.infinity_polling(
+                timeout=60,
+                long_polling_timeout=60,
+                logger_level=None  # Отключаем лишние логи
+            )
+        except ApiTelegramException as e:
+            if e.error_code == 409:
+                print("⚠️ Конфликт 409 (другой экземпляр). Ждем 15 секунд...")
+                time.sleep(15)
+            else:
+                print(f"Ошибка Telegram API: {e}")
+                time.sleep(5)
+        except Exception as e:
+            print(f"Критическая ошибка polling: {e}")
+            traceback.print_exc()
+            time.sleep(10)
+
+if __name__ == "__main__":
+    print("Сервис 'Актеры' запускается...")
+    threading.Thread(target=run_health_server, daemon=True).start()
+    threading.Thread(target=background_checker, daemon=True).start()
+    start_bot_polling()
