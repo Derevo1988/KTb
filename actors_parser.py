@@ -1,213 +1,188 @@
-from playwright.sync_api import sync_playwright
+import os
+import sys
 import time
+import threading
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
+
 import telebot
 from telebot import types
 from telebot.apihelper import ApiTelegramException
-import threading
-import traceback
-import os
-import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-# ==========================================
-# НАСТРОЙКИ
-# ==========================================
-TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
-CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+PORT = int(os.getenv("PORT", "10000"))
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "300"))
+TARGET_URL = os.getenv("ACTORS_URL", "https://www.kino-teatr.ru/mourn/y2026/m14/")
 
 if not TOKEN or not CHAT_ID:
-    print("⚠️ ОШИБКА: Не заданы TELEGRAM_BOT_TOKEN и/или TELEGRAM_CHAT_ID")
-    sys.exit(1)
+    raise SystemExit("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render environment.")
 
-bot = telebot.TeleBot(TOKEN)
+bot = telebot.TeleBot(TOKEN, parse_mode=None)
+state_lock = threading.Lock()
+last_success = 0
+last_error = None
+polling_started = False
 
-# ==========================================
-# ПАРСИНГ САЙТА
-# ==========================================
+
 def get_current_actors(max_retries=3):
-    for attempt in range(max_retries):
+    global last_success, last_error
+    for attempt in range(1, max_retries + 1):
         try:
+            result = {}
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
-                user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                context = browser.new_context(user_agent=user_agent)
-                page = context.new_page()
-                
-                page.goto("https://www.kino-teatr.ru/mourn/y2026/m14/", timeout=60000, wait_until="domcontentloaded")
-                
                 try:
-                    page.wait_for_selector("div.list_item", timeout=10000)
-                except:
-                    print(f"  Попытка {attempt + 1}: элементы не найдены. Повтор...")
+                    context = browser.new_context(
+                        user_agent=("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    page = context.new_page()
+                    page.goto(TARGET_URL, timeout=45000, wait_until="domcontentloaded")
+                    page.wait_for_selector("div.list_item", timeout=15000)
+                    for item in page.locator("div.list_item").all():
+                        link = item.locator("div.list_item_details a").first
+                        if link.count() == 0:
+                            continue
+                        name = link.inner_text().strip()
+                        href = link.get_attribute("href")
+                        if href:
+                            if href.startswith("/"):
+                                href = "https://www.kino-teatr.ru" + href
+                            result[href] = name
+                finally:
                     browser.close()
-                    time.sleep(3)
-                    continue
 
-                items = page.query_selector_all("div.list_item")
-                current_data = {}
-
-                for item in items:
-                    details = item.query_selector("div.list_item_details")
-                    if not details:
-                        continue
-                    link_tag = details.query_selector("a")
-                    if not link_tag:
-                        continue
-                    name = link_tag.inner_text().strip()
-                    href = link_tag.get_attribute("href")
-                    if href:
-                        if href.startswith("/"):
-                            href = "https://www.kino-teatr.ru" + href
-                        current_data[href] = name
-
-                browser.close()
-                
-                if current_data:
-                    return current_data
-                else:
-                    print(f"  Попытка {attempt + 1}: список пуст. Повтор...")
-                    time.sleep(3)
-
-        except Exception as e:
-            print(f"  Ошибка при попытке {attempt + 1}: {e}")
-            time.sleep(3)
-
-    print("❌ Не удалось собрать данные после всех попыток.")
+            if result:
+                with state_lock:
+                    last_success = int(time.time())
+                    last_error = None
+                return result
+            raise RuntimeError("Страница открылась, но список не найден/пуст.")
+        except Exception as exc:
+            with state_lock:
+                last_error = str(exc)[:500]
+            print(f"[parser] Попытка {attempt}/{max_retries}: {exc}", flush=True)
+            if attempt < max_retries:
+                time.sleep(3 * attempt)
     return {}
 
-# ==========================================
-# ОБРАБОТЧИКИ КОМАНД
-# ==========================================
-@bot.message_handler(commands=['start'])
+
+def safe_send(chat_id, text, **kwargs):
+    try:
+        return bot.send_message(chat_id, text, **kwargs)
+    except Exception:
+        print("[telegram] Ошибка отправки:", flush=True)
+        traceback.print_exc()
+        return None
+
+
+def format_actor_list(data):
+    lines = [f"📋 Текущие анкеты ({len(data)}):", ""]
+    for url, name in list(data.items())[:80]:
+        # Avoid HTML parse errors from names/URLs; Telegram link uses URL-encoded href.
+        lines.append(f"• {name}\n{url}")
+    text = "\n".join(lines)
+    return text[:3900]
+
+
+@bot.message_handler(commands=["start"])
 def start_message(message):
     markup = types.InlineKeyboardMarkup()
-    btn_ping = types.InlineKeyboardButton("📡 Ping (Показать текущие анкеты)", callback_data='ping')
-    markup.add(btn_ping)
-    bot.send_message(message.chat.id, "Привет! Я слежу за новыми анкетами.\nНажми на кнопку ниже для проверки.", reply_markup=markup)
+    markup.add(types.InlineKeyboardButton("📡 Проверить сейчас", callback_data="ping"))
+    safe_send(message.chat.id, "Привет! Я слежу за обновлениями. Нажми кнопку для ручной проверки.", reply_markup=markup)
 
-@bot.callback_query_handler(func=lambda call: call.data == 'ping')
+
+@bot.callback_query_handler(func=lambda call: call.data == "ping")
 def handle_ping(call):
-    bot.answer_callback_query(call.id, "Запрашиваю данные...")
-    msg = bot.send_message(call.message.chat.id, "⏳ Собираю список...")
-    
     try:
-        current_data = get_current_actors()
-        if not current_data:
-            bot.edit_message_text("❌ Не удалось собрать данные с сайта. Попробуйте позже.", chat_id=call.message.chat.id, message_id=msg.message_id)
-            return
-            
-        text = f"📋 <b>Текущие анкеты ({len(current_data)} чел.):</b>\n\n"
-        for link, name in current_data.items():
-            text += f"• <a href='{link}'>{name}</a>\n"
-        bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=msg.message_id, parse_mode='HTML', disable_web_page_preview=True)
-        
-    except Exception as e:
-        print(f"[ОШИБКА PING] {e}")
-        traceback.print_exc()
-        bot.edit_message_text("❌ Ошибка при сборе данных.", chat_id=call.message.chat.id, message_id=msg.message_id)
+        bot.answer_callback_query(call.id, "Проверяю сайт…")
+    except Exception:
+        pass
+    safe_send(call.message.chat.id, "⏳ Проверяю…")
+    data = get_current_actors()
+    if data:
+        safe_send(call.message.chat.id, format_actor_list(data), disable_web_page_preview=True)
+    else:
+        safe_send(call.message.chat.id, "❌ Не удалось получить список. Попробую снова при следующем цикле.")
 
-# ==========================================
-# ФОНОВАЯ ПРОВЕРКА
-# ==========================================
+
 def background_checker():
-    print("Фоновая проверка запущена.")
+    print("[monitor] Фоновая проверка запущена", flush=True)
     known_links = set()
     first_run = True
-
     while True:
         try:
-            print(f"[{time.strftime('%H:%M:%S')}] Проверяем...")
-            current_data = get_current_actors()
-            
-            if not current_data:
-                print("  Данные не получены, пропускаем цикл.")
-                time.sleep(300)
-                continue
-
-            if first_run:
-                print(f"Первый запуск: {len(current_data)} анкет.")
-                try:
-                    bot.send_message(CHAT_ID, f"✅ Бот запущен. Начинаю слежку.")
-                except Exception as e:
-                    print(f"Не удалось отправить приветствие: {e}")
-                known_links.update(current_data.keys())
+            print(f"[monitor] Проверка {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+            data = get_current_actors()
+            if not data:
+                print("[monitor] Нет данных; не обновляю known_links.", flush=True)
+            elif first_run:
+                known_links.update(data)
                 first_run = False
+                safe_send(CHAT_ID, f"✅ Мониторинг запущен. Сейчас найдено анкет: {len(data)}.")
             else:
-                new_links = set(current_data.keys()) - known_links
-                if new_links:
-                    print(f"Новые анкеты: {len(new_links)}")
-                    for link in new_links:
-                        name = current_data[link]
-                        print(f"  • {name}")
-                        msg = f"🆕 <b>Новая анкета!</b>\n\n👤 <a href='{link}'>{name}</a>"
-                        try:
-                            bot.send_message(CHAT_ID, msg, parse_mode='HTML', disable_web_page_preview=True)
-                        except Exception as e:
-                            print(f"Ошибка отправки уведомления: {e}")
-                        known_links.add(link)
-                else:
-                    print("Новых нет.")
-                    
-        except Exception as e:
-            print(f"[ОШИБКА ФОНА] {e}")
+                new_links = set(data) - known_links
+                for url in sorted(new_links):
+                    name = data[url]
+                    safe_send(CHAT_ID, f"🆕 Новая анкета!\n{name}\n{url}", disable_web_page_preview=True)
+                known_links.update(data)
+                print(f"[monitor] Новых анкет: {len(new_links)}", flush=True)
+        except Exception:
             traceback.print_exc()
-        time.sleep(300)
+        time.sleep(max(60, CHECK_INTERVAL))
 
-# ==========================================
-# ВЕБ-СЕРВЕР ДЛЯ RENDER
-# ==========================================
-class HealthCheckHandler(BaseHTTPRequestHandler):
+
+class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        path = self.path.split("?", 1)[0]
+        if path not in ("/", "/health", "/healthz"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        with state_lock:
+            ok = last_success > 0
+            details = f"last_success={last_success};last_error={last_error or 'none'}"
+        body = ("OK " if ok else "STARTING ") + details
+        self.send_response(200 if ok else 503)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write("OK".encode())
-    def log_message(self, format, *args):
-        pass
+        self.wfile.write(body.encode("utf-8"))
+
+    def log_message(self, fmt, *args):
+        print("[health] " + (fmt % args), flush=True)
+
 
 def run_health_server():
-    port = int(os.environ.get('PORT', 10000))
-    server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
+    print(f"[health] HTTP server listening on {PORT}", flush=True)
     server.serve_forever()
 
-# ==========================================
-# ЗАПУСК С ОБРАБОТКОЙ 409
-# ==========================================
-def start_bot_polling():
-    # Даем старому контейнеру время завершиться
-    print("Ожидание 10 секунд перед запуском polling...")
-    time.sleep(10)
-    
-    # Очищаем возможный вебхук
-    try:
-        bot.remove_webhook()
-        time.sleep(1)
-    except Exception as e:
-        print(f"Не удалось удалить вебхук: {e}")
 
-    print("🤖 Бот готов. Начинаю polling...")
-    
+def start_polling():
+    global polling_started
+    # Ensure only this process uses Telegram long polling; remove webhook first.
+    try:
+        bot.delete_webhook(drop_pending_updates=False)
+    except Exception as exc:
+        print(f"[telegram] Не удалось удалить webhook: {exc}", flush=True)
+    polling_started = True
     while True:
         try:
-            # infinity_polling сам обрабатывает переподключения
-            bot.infinity_polling(
-                timeout=60,
-                long_polling_timeout=60,
-                logger_level=None  # Отключаем лишние логи
-            )
-        except ApiTelegramException as e:
-            if e.error_code == 409:
-                print("⚠️ Конфликт 409 (другой экземпляр). Ждем 15 секунд...")
-                time.sleep(15)
-            else:
-                print(f"Ошибка Telegram API: {e}")
-                time.sleep(5)
-        except Exception as e:
-            print(f"Критическая ошибка polling: {e}")
+            print("[telegram] Запуск polling", flush=True)
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
+        except ApiTelegramException as exc:
+            print(f"[telegram] API error: {exc}", flush=True)
+            time.sleep(10)
+        except Exception:
             traceback.print_exc()
             time.sleep(10)
 
+
 if __name__ == "__main__":
-    print("Сервис 'Актеры' запускается...")
-    threading.Thread(target=run_health_server, daemon=True).start()
-    threading.Thread(target=background_checker, daemon=True).start()
-    start_bot_polling()
+    print("[startup] Actors monitor starting", flush=True)
+    threading.Thread(target=run_health_server, daemon=True, name="health").start()
+    threading.Thread(target=background_checker, daemon=True, name="monitor").start()
+    start_polling()
