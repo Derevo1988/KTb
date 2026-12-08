@@ -2,8 +2,9 @@ import os
 import time
 import threading
 import traceback
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import telebot
 from telebot import types
@@ -23,6 +24,30 @@ bot = telebot.TeleBot(TOKEN, parse_mode=None)
 state_lock = threading.Lock()
 last_success = 0
 last_error = "Проверка ещё не выполнялась"
+
+
+def valid_profile_link(href, text, base_url):
+    href = (href or "").strip()
+    text = (text or "").strip()
+    if not href or not text or len(text) > 140 or len(text) < 2:
+        return False
+    if "@" in text or text.lower().startswith(("mailto:", "tel:", "javascript:")):
+        return False
+    if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+        return False
+    absolute = urljoin(base_url, href)
+    parsed = urlparse(absolute)
+    base = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or parsed.netloc.lower() not in ("kino-teatr.ru", "www.kino-teatr.ru"):
+        return False
+    if parsed.path.rstrip("/") == base.path.rstrip("/") and not parsed.query:
+        return False
+    # Ignore mailto links and tracking/search URLs carrying long query strings.
+    if parsed.query and len(parsed.query) > 80:
+        return False
+    if text.lower() in ("подробнее", "читать", "далее", "войти", "регистрация", "главная"):
+        return False
+    return True
 
 
 def get_current_actors(max_retries=3):
@@ -45,24 +70,18 @@ def get_current_actors(max_retries=3):
                     title = page.title()
                     final_url = page.url
 
-                    # First try the known site markup; do not fail just because
-                    # this selector is absent—capture useful diagnostics instead.
                     cards = page.locator("div.list_item")
-                    count = cards.count()
-                    if count:
-                        for item in cards.all():
-                            links = item.locator("a")
-                            for j in range(links.count()):
-                                link = links.nth(j)
-                                href = link.get_attribute("href")
-                                name = link.inner_text().strip()
-                                if href and name:
-                                    absolute = urljoin(final_url, href)
-                                    if "kino-teatr.ru" in absolute:
-                                        result[absolute] = name
-                                    break
+                    for item in cards.all():
+                        links = item.locator("a[href]")
+                        for j in range(links.count()):
+                            link = links.nth(j)
+                            href = link.get_attribute("href")
+                            name = link.inner_text().strip()
+                            if valid_profile_link(href, name, final_url):
+                                absolute = urljoin(final_url, href)
+                                result[absolute] = name
+                                break
 
-                    # Fallback: links in the memorial section, excluding navigation.
                     if not result:
                         anchors = page.locator("a[href]")
                         for j in range(min(anchors.count(), 1500)):
@@ -70,16 +89,17 @@ def get_current_actors(max_retries=3):
                             href = link.get_attribute("href") or ""
                             name = link.inner_text().strip()
                             absolute = urljoin(final_url, href)
-                            if (name and len(name) < 160 and
-                                    ("mourn" in absolute.lower() or "person" in absolute.lower()) and
-                                    "kino-teatr.ru" in absolute):
+                            if valid_profile_link(href, name, final_url) and (
+                                "mourn" in absolute.lower() or "person" in absolute.lower()
+                                or "/kino/" in absolute.lower()
+                            ):
                                 result[absolute] = name
 
                     if not result:
                         body_text = (page.locator("body").inner_text() or "")[:700].replace("\n", " | ")
                         diagnostic = (f"HTTP={status}; title={title!r}; final_url={final_url}; "
                                       f"body={body_text!r}; html_len={len(page.content())}")
-                        raise RuntimeError("Не извлечены карточки. " + diagnostic)
+                        raise RuntimeError("Не извлечены профильные ссылки. " + diagnostic)
                 finally:
                     browser.close()
 
@@ -107,9 +127,9 @@ def safe_send(chat_id, text, **kwargs):
 
 
 def format_actor_list(data):
-    lines = [f"📋 Текущие анкеты ({len(data)}):", ""]
+    lines = [f"📋 <b>Текущие анкеты ({len(data)}):</b>", ""]
     for url, name in list(data.items())[:80]:
-        lines.append(f"• {name}\n{url}")
+        lines.append(f'• <a href="{html.escape(url, quote=True)}">{html.escape(name)}</a>')
     return "\n".join(lines)[:3900]
 
 
@@ -130,7 +150,7 @@ def handle_ping(call):
     data = get_current_actors()
     safe_send(call.message.chat.id, format_actor_list(data) if data else
               "❌ Не удалось получить список. Подробности записаны в лог Render.",
-              disable_web_page_preview=True)
+              parse_mode="HTML", disable_web_page_preview=True)
 
 
 def background_checker():
@@ -150,7 +170,9 @@ def background_checker():
             else:
                 new_links = set(data) - known_links
                 for url in sorted(new_links):
-                    safe_send(CHAT_ID, f"🆕 Новая анкета!\n{data[url]}\n{url}", disable_web_page_preview=True)
+                    name = html.escape(data[url])
+                    safe_send(CHAT_ID, f'🆕 <b>Новая анкета!</b> <a href="{html.escape(url, quote=True)}">{name}</a>',
+                              parse_mode="HTML", disable_web_page_preview=True)
                 known_links.update(data)
                 print(f"[monitor] Новых анкет: {len(new_links)}", flush=True)
         except Exception:
@@ -165,9 +187,6 @@ class HealthHandler(BaseHTTPRequestHandler):
             body = b"Not found"
             self.send_response(404)
         else:
-            # Render's HTTP health probe checks process availability.
-            # Parser/site health is reported in the body/log, not as 503,
-            # otherwise Render may repeatedly restart a healthy bot.
             with state_lock:
                 details = f"process=alive;last_success={last_success};last_error={last_error or 'none'}"
             body = details.encode("utf-8")
