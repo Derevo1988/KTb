@@ -37,7 +37,7 @@ def get_current_actors(max_retries=3):
                 try:
                     context = browser.new_context(
                         user_agent=("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"))
                     page = context.new_page()
                     page.goto(TARGET_URL, timeout=45000, wait_until="domcontentloaded")
                     page.wait_for_selector("div.list_item", timeout=15000)
